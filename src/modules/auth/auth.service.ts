@@ -52,32 +52,72 @@ export class AuthService {
     const identifier = input.email.toLowerCase().trim();
 
     // Support login via either email or student register number
+    // Only query student table when identifier doesn't look like an email
     let normalizedEmail = identifier;
-    const studentMatch = await prisma.student.findFirst({
-      where: { registerNumber: { equals: identifier, mode: "insensitive" } },
-      include: { user: true },
-    });
-    if (studentMatch) {
-      normalizedEmail = studentMatch.user.email.toLowerCase();
+    let studentUser: {
+      id: string;
+      email: string;
+      passwordHash: string;
+      firstName: string;
+      lastName: string;
+      role: Role;
+      isActive: boolean;
+      departmentId: string | null;
+      department: { id: string; code: string; name: string } | null;
+    } | null = null;
+
+    if (!identifier.includes("@")) {
+      const studentMatch = await prisma.student.findFirst({
+        where: { registerNumber: { equals: identifier, mode: "insensitive" } },
+        select: {
+          user: {
+            select: {
+              id: true,
+              email: true,
+              passwordHash: true,
+              firstName: true,
+              lastName: true,
+              role: true,
+              isActive: true,
+              departmentId: true,
+              department: { select: { id: true, code: true, name: true } },
+            },
+          },
+        },
+      });
+      if (studentMatch) {
+        normalizedEmail = studentMatch.user.email.toLowerCase();
+        studentUser = studentMatch.user;
+      }
     }
 
     const lockoutKey = `auth:lockout:${normalizedEmail}`;
     const failedAttemptsKey = `auth:failed:${normalizedEmail}`;
 
-    // 1. Check if account is temporarily locked out
-    const isLocked = await cacheService.get<boolean>(lockoutKey);
+    // 1. Check lockout status and fetch user (if not already loaded) in parallel
+    const [isLocked, user] = await Promise.all([
+      cacheService.get<boolean>(lockoutKey),
+      studentUser
+        ? Promise.resolve(studentUser)
+        : prisma.user.findUnique({
+            where: { email: normalizedEmail },
+            select: {
+              id: true,
+              email: true,
+              passwordHash: true,
+              firstName: true,
+              lastName: true,
+              role: true,
+              isActive: true,
+              departmentId: true,
+              department: { select: { id: true, code: true, name: true } },
+            },
+          }),
+    ]);
+
     if (isLocked) {
       throw new TooManyRequestsError("Too many failed login attempts. Account temporarily locked for 15 seconds.");
     }
-
-    const user = await prisma.user.findUnique({
-      where: { email: normalizedEmail },
-      include: {
-        department: {
-          select: { id: true, code: true, name: true },
-        },
-      },
-    });
 
     // Constant-time execution: run Argon2 verify against dummy hash even if user doesn't exist
     const passwordHash = user ? user.passwordHash : DUMMY_HASH;
@@ -103,39 +143,39 @@ export class AuthService {
       throw new UnauthorizedError("Your account has been deactivated. Please contact an administrator.");
     }
 
-    // Reset failed login counters upon successful authentication
-    await cacheService.del(failedAttemptsKey);
-    await cacheService.del(lockoutKey);
-
     // Generate secure cryptographically random refresh token
     const rawRefreshToken = crypto.randomBytes(40).toString("hex");
     const tokenHash = this.hashToken(rawRefreshToken);
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
-    // Store hashed refresh token in database
-    await prisma.refreshToken.create({
-      data: {
-        userId: user.id,
-        tokenHash,
-        expiresAt,
-        userAgent,
+    // Execute post-login cache & session updates in parallel
+    await Promise.all([
+      cacheService.del(failedAttemptsKey),
+      cacheService.del(lockoutKey),
+      cacheService.set(`user:active:${user.id}`, true, 300),
+      prisma.refreshToken.create({
+        data: {
+          userId: user.id,
+          tokenHash,
+          expiresAt,
+          userAgent,
+          ipAddress,
+        },
+      }),
+    ]);
+
+    // Audit log asynchronously so login response isn't blocked
+    void auditService
+      .log({
+        actorUserId: user.id,
+        action: "AUTH_LOGIN",
+        entityType: "User",
+        entityId: user.id,
+        metadata: { role: user.role, email: user.email },
         ipAddress,
-      },
-    });
-
-    // Cache active user status in Redis
-    await cacheService.set(`user:active:${user.id}`, true, 300);
-
-    // Audit log state-changing security action
-    await auditService.log({
-      actorUserId: user.id,
-      action: "AUTH_LOGIN",
-      entityType: "User",
-      entityId: user.id,
-      metadata: { role: user.role, email: user.email },
-      ipAddress,
-      userAgent,
-    });
+        userAgent,
+      })
+      .catch(() => {});
 
     return {
       user: {
