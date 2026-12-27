@@ -35,6 +35,7 @@ jobs:
         run: npx prisma validate
         env:
           DATABASE_URL: postgresql://user:pass@localhost:5432/nodue?schema=public
+          DIRECT_DATABASE_URL: postgresql://user:pass@localhost:5432/nodue?schema=public
 
       - name: TypeScript check
         run: npx tsc --noEmit
