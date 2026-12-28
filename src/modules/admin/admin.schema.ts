@@ -200,7 +200,14 @@ export const assignHodSchema = z.object({
   userId: z.string().uuid("Invalid user ID format"),
 });
 
+export const enableStaffProfileSchema = z.object({
+  employeeCode: z.string().min(2, "Employee code must be at least 2 characters").max(30).trim(),
+  designation: z.string().min(2, "Designation must be at least 2 characters").max(80).trim(),
+  departmentId: z.string().uuid("Invalid department ID").optional(),
+});
+
 export type UpdateUserInput = z.infer<typeof updateUserSchema>;
 export type AssignHodInput = z.infer<typeof assignHodSchema>;
+export type EnableStaffProfileInput = z.infer<typeof enableStaffProfileSchema>;
 
 

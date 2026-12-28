@@ -118,7 +118,7 @@ export const advisorRepository = {
       prisma.feeVerification.count({
         where: {
           student: { classroomId },
-          OR: [{ advisorApproved: true }, { hodApproved: true }],
+          OR: [{ advisorApproved: true }, { hodApproved: true }, { cashierApproved: true }],
         },
       }),
       prisma.auditLog.findMany({
@@ -710,6 +710,7 @@ export const advisorRepository = {
         verifiedAt: true,
         user: { select: safeUserSelect },
         classroom: { select: { subjects: { select: { id: true } } } },
+        subjectExclusions: { select: { subjectId: true } },
         approvals: { select: { approverRole: true, subjectId: true, status: true } },
         feeVerification: { select: { advisorApproved: true, hodApproved: true, cashierApproved: true } },
       },
@@ -717,11 +718,15 @@ export const advisorRepository = {
 
     const complete: typeof stale = [];
     for (const s of stale) {
+      const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+      const activeSubjectIds = new Set(
+        s.classroom.subjects.map((sub) => sub.id).filter((id) => !excludedIds.has(id))
+      );
       const subjectStatus = new Map<string, StageDecision>();
       let advisorDecision: StageDecision = "PENDING";
       let hodDecision: StageDecision = "PENDING";
       for (const a of s.approvals) {
-        if (a.approverRole === Role.STAFF && a.subjectId) {
+        if (a.approverRole === Role.STAFF && a.subjectId && activeSubjectIds.has(a.subjectId)) {
           subjectStatus.set(a.subjectId, (a.status as StageDecision) ?? "PENDING");
         } else if (a.approverRole === Role.ADVISOR && !a.subjectId) {
           advisorDecision = (a.status as StageDecision) ?? "PENDING";
@@ -731,7 +736,7 @@ export const advisorRepository = {
       }
       const statuses = [...subjectStatus.values()];
       const fv = deriveFinalVerification({
-        subjectsTotal: s.classroom.subjects.length,
+        subjectsTotal: activeSubjectIds.size,
         subjectsApproved: statuses.filter((v) => v === "APPROVED").length,
         subjectsRejected: statuses.filter((v) => v === "REJECTED").length,
         advisorDecision,
@@ -828,6 +833,9 @@ export const advisorRepository = {
         approvals: {
           where: { approverRole: Role.ADVISOR },
           select: { id: true, status: true, remarks: true, updatedAt: true },
+        },
+        subjectExclusions: {
+          select: { subjectId: true },
         },
         feeVerification: {
           select: { advisorApproved: true, hodApproved: true, cashierApproved: true },
@@ -939,6 +947,9 @@ export const advisorRepository = {
         },
         approvals: {
           select: { approverRole: true, subjectId: true, status: true, remarks: true },
+        },
+        subjectExclusions: {
+          select: { subjectId: true },
         },
       },
       orderBy: { registerNumber: "asc" },

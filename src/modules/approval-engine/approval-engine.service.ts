@@ -78,11 +78,15 @@ export async function batchGetClearanceSummaries(
   const studentIds = students.map((s) => s.id);
   const classroomIds = [...new Set(students.map((s) => s.classroomId).filter(Boolean))];
 
-  const [subjects, staffApprovals, roleApprovals, feeVerifications, verifications] =
+  const [subjects, exclusions, staffApprovals, roleApprovals, feeVerifications, verifications] =
     await Promise.all([
       prisma.subject.findMany({
         where: { classroomId: { in: classroomIds } },
         select: { id: true, classroomId: true },
+      }),
+      prisma.studentSubjectExclusion.findMany({
+        where: { studentId: { in: studentIds } },
+        select: { studentId: true, subjectId: true },
       }),
       prisma.approval.findMany({
         where: {
@@ -116,6 +120,16 @@ export async function batchGetClearanceSummaries(
     const list = classroomSubjectIds.get(s.classroomId) ?? [];
     list.push(s.id);
     classroomSubjectIds.set(s.classroomId, list);
+  }
+
+  const excludedByStudent = new Map<string, Set<string>>();
+  for (const ex of exclusions) {
+    let set = excludedByStudent.get(ex.studentId);
+    if (!set) {
+      set = new Set();
+      excludedByStudent.set(ex.studentId, set);
+    }
+    set.add(ex.subjectId);
   }
 
   const staffByStudent = new Map<string, Map<string, ApprovalStatus>>();
@@ -154,7 +168,10 @@ export async function batchGetClearanceSummaries(
   }
 
   for (const s of students) {
-    const subIds = classroomSubjectIds.get(s.classroomId) ?? [];
+    const excludedSet = excludedByStudent.get(s.id);
+    const subIds = (classroomSubjectIds.get(s.classroomId) ?? []).filter(
+      (id) => !excludedSet?.has(id)
+    );
     const staffMap = staffByStudent.get(s.id);
     let approved = 0;
     let rejected = 0;
@@ -283,6 +300,9 @@ export const approvalEngine = {
             },
           },
         },
+        subjectExclusions: {
+          select: { subjectId: true },
+        },
         approvals: {
           where: { subjectId: null, approverRole: { in: [Role.ADVISOR, Role.HOD] } },
           select: { approverRole: true, status: true },
@@ -297,9 +317,12 @@ export const approvalEngine = {
       throw new NotFoundError("Student not found.");
     }
 
+    const excludedIds = new Set(student.subjectExclusions.map((e) => e.subjectId));
+    const effectiveSubjects = student.classroom.subjects.filter((s) => !excludedIds.has(s.id));
+
     let approved = 0;
     let rejected = 0;
-    const items = student.classroom.subjects.map((s) => {
+    const items = effectiveSubjects.map((s) => {
       const decision = (s.approvals[0]?.status ?? "PENDING") as StageDecision;
       if (decision === "APPROVED") approved++;
       else if (decision === "REJECTED") rejected++;
@@ -889,6 +912,9 @@ export const approvalEngine = {
             },
           },
         },
+        subjectExclusions: {
+          select: { subjectId: true },
+        },
         approvals: {
           where: { subjectId: null, approverRole: { in: [Role.ADVISOR, Role.HOD] } },
           select: { approverRole: true, status: true },
@@ -900,7 +926,8 @@ export const approvalEngine = {
     });
     if (!student || student.isVerified) return student?.isVerified ?? false;
 
-    const subjects = student.classroom.subjects;
+    const excludedIds = new Set(student.subjectExclusions.map((e) => e.subjectId));
+    const subjects = student.classroom.subjects.filter((s) => !excludedIds.has(s.id));
     const allStaffApproved =
       subjects.length > 0 &&
       subjects.every((s) => s.approvals[0]?.status === "APPROVED");

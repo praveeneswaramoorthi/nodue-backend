@@ -12,6 +12,7 @@ import {
   getClassroomsQuerySchema,
   classroomIdParamSchema,
   createAdvisorSchema,
+  promoteStaffToAdvisorSchema,
   updateAdvisorSchema,
   getAdvisorsQuerySchema,
   advisorIdParamSchema,
@@ -31,6 +32,7 @@ import {
   UpdateClassroomInput,
   GetClassroomsQuery,
   CreateAdvisorInput,
+  PromoteStaffToAdvisorInput,
   UpdateAdvisorInput,
   GetAdvisorsQuery,
   AssignAdvisorClassroomInput,
@@ -136,6 +138,22 @@ export const hodRoutes: FastifyPluginAsync = async (fastify) => {
       preValidation: [validateQuery(getAdvisorsQuerySchema)],
     },
     hodController.getAdvisors
+  );
+
+  // Must come before /advisors/:id so Fastify doesn't match the static paths as :id
+  fastify.get(
+    "/advisors/staff-candidates",
+    { preHandler: hodGuard },
+    hodController.getStaffCandidates
+  );
+
+  fastify.post<{ Body: PromoteStaffToAdvisorInput }>(
+    "/advisors/promote-staff",
+    {
+      preHandler: hodGuard,
+      preValidation: [validateBody(promoteStaffToAdvisorSchema)],
+    },
+    hodController.promoteStaffToAdvisor
   );
 
   fastify.get<{ Params: { id: string } }>(

@@ -135,7 +135,14 @@ export const adminRepository = {
         ...safeUserSelect,
         advisorProfile: false,
         studentProfile: false,
-        staffProfile: false,
+        staffProfile: {
+          select: {
+            id: true,
+            employeeCode: true,
+            designation: true,
+            _count: { select: { subjectStaff: true } },
+          },
+        },
       },
     });
   },
@@ -174,16 +181,48 @@ export const adminRepository = {
           departmentId: data.departmentId,
           isActive: true,
         },
-        select: safeUserSelect,
+        select: {
+          ...safeUserSelect,
+          staffProfile: {
+            select: {
+              id: true,
+              employeeCode: true,
+              designation: true,
+              _count: { select: { subjectStaff: true } },
+            },
+          },
+        },
       });
 
       // Step 2: Atomically assign as HOD (DB unique constraint is the final guard)
-      await tx.department.update({
+      const dept = await tx.department.update({
         where: { id: data.departmentId },
         data: { hodUserId: newUser.id },
+        select: { code: true },
       });
 
-      return newUser;
+      // Step 3: Auto-attach a teaching Staff profile so this HOD appears in
+      // advisor subject assignments and gets single-login HOD + Teaching access.
+      const baseCode = `HOD-${dept.code.replace(/[^A-Za-z0-9]/g, "").toUpperCase()}`.slice(0, 22);
+      const codeExists = await tx.staff.findUnique({ where: { employeeCode: baseCode }, select: { id: true } });
+      const employeeCode = codeExists ? `${baseCode}-${newUser.id.slice(0, 4).toUpperCase()}` : baseCode;
+      const staffProfile = await tx.staff.create({
+        data: {
+          userId: newUser.id,
+          employeeCode,
+          designation: "Professor & HOD",
+          departmentId: data.departmentId,
+          classroomId: null,
+        },
+        select: {
+          id: true,
+          employeeCode: true,
+          designation: true,
+          _count: { select: { subjectStaff: true } },
+        },
+      });
+
+      return { ...newUser, staffProfile };
     });
   },
 
@@ -228,7 +267,17 @@ export const adminRepository = {
         skip,
         take: limit,
         orderBy: { createdAt: "desc" },
-        select: safeUserSelect,
+        select: {
+          ...safeUserSelect,
+          staffProfile: {
+            select: {
+              id: true,
+              employeeCode: true,
+              designation: true,
+              _count: { select: { subjectStaff: true } },
+            },
+          },
+        },
       }),
       prisma.user.count({ where }),
     ]);
@@ -375,6 +424,55 @@ export const adminRepository = {
 
   async findStaffByEmployeeCode(employeeCode: string) {
     return prisma.staff.findUnique({ where: { employeeCode }, select: { id: true } });
+  },
+
+  async findUserWithStaffProfile(userId: string) {
+    return prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        ...safeUserSelect,
+        staffProfile: {
+          select: {
+            id: true,
+            employeeCode: true,
+            designation: true,
+            departmentId: true,
+            _count: { select: { subjectStaff: true } },
+          },
+        },
+      },
+    });
+  },
+
+  async createStaffProfileForUser(data: {
+    userId: string;
+    employeeCode: string;
+    designation: string;
+    departmentId: string;
+  }) {
+    return prisma.staff.create({
+      data: {
+        userId: data.userId,
+        employeeCode: data.employeeCode,
+        designation: data.designation,
+        departmentId: data.departmentId,
+        classroomId: null,
+      },
+      select: {
+        id: true,
+        employeeCode: true,
+        designation: true,
+        departmentId: true,
+        _count: { select: { subjectStaff: true } },
+      },
+    });
+  },
+
+  async deleteStaffProfile(userId: string) {
+    return prisma.staff.delete({
+      where: { userId },
+      select: { id: true, employeeCode: true },
+    });
   },
 
   async createStaffAccount(
@@ -524,7 +622,17 @@ export const adminRepository = {
           ...(data.departmentId !== undefined && { departmentId: data.departmentId }),
           ...(data.isActive !== undefined && { isActive: data.isActive }),
         },
-        select: safeUserSelect,
+        select: {
+          ...safeUserSelect,
+          staffProfile: {
+            select: {
+              id: true,
+              employeeCode: true,
+              designation: true,
+              _count: { select: { subjectStaff: true } },
+            },
+          },
+        },
       });
 
       // If updated user is HOD and has departmentId, link as department HOD
@@ -566,7 +674,17 @@ export const adminRepository = {
           role: Role.HOD,
           departmentId: departmentId,
         },
-        select: safeUserSelect,
+        select: {
+          ...safeUserSelect,
+          staffProfile: {
+            select: {
+              id: true,
+              employeeCode: true,
+              designation: true,
+              _count: { select: { subjectStaff: true } },
+            },
+          },
+        },
       });
 
       // 4. Set department's hodUserId

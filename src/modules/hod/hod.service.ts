@@ -3,12 +3,13 @@ import { prisma } from "../../plugins/database";
 import { cacheService } from "../../plugins/redis";
 import { hashPassword } from "../../utils/password";
 import { auditService } from "../../utils/auditService";
-import { ConflictError, ForbiddenError, NotFoundError } from "../../utils/errors";
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "../../utils/errors";
 import {
   CreateClassroomInput,
   UpdateClassroomInput,
   GetClassroomsQuery,
   CreateAdvisorInput,
+  PromoteStaffToAdvisorInput,
   UpdateAdvisorInput,
   GetAdvisorsQuery,
   UpdateDepartmentInput,
@@ -218,6 +219,130 @@ export const hodService = {
 
   async getAdvisors(departmentId: string, query: GetAdvisorsQuery) {
     return hodRepository.getPaginatedAdvisors(departmentId, query);
+  },
+
+  async getStaffCandidates(departmentId: string) {
+    return hodRepository.getDepartmentStaffCandidates(departmentId);
+  },
+
+  async promoteStaffToAdvisor(
+    departmentId: string,
+    data: PromoteStaffToAdvisorInput,
+    actorUserId: string,
+    ipAddress?: string
+  ) {
+    const staff = await prisma.staff.findUnique({
+      where: { id: data.staffId },
+      select: {
+        id: true,
+        userId: true,
+        departmentId: true,
+        employeeCode: true,
+        user: {
+          select: {
+            id: true,
+            email: true,
+            firstName: true,
+            lastName: true,
+            role: true,
+            isActive: true,
+            advisorProfile: { select: { id: true } },
+          },
+        },
+      },
+    });
+
+    if (!staff) {
+      throw new NotFoundError("Staff member not found.");
+    }
+    if (staff.departmentId !== departmentId) {
+      throw new ForbiddenError("Access denied. Staff member does not belong to your department.");
+    }
+    if (!staff.user.isActive) {
+      throw new ValidationError("Inactive staff accounts cannot be promoted to Advisor.");
+    }
+    if (staff.user.role !== Role.STAFF || staff.user.advisorProfile) {
+      throw new ConflictError("This staff member is already an Advisor or holds another role.");
+    }
+
+    let replaceAdvisorRecordId: string | null = null;
+    let replacedAdvisorUserId: string | null = null;
+    let targetClassroomId: string | null = data.classroomId ?? null;
+
+    if (data.replaceAdvisorId) {
+      const prevAdvisor = await hodRepository.getAdvisorById(data.replaceAdvisorId, departmentId);
+      if (!prevAdvisor) {
+        throw new NotFoundError("Advisor to replace was not found in your department.");
+      }
+      if (prevAdvisor.userId === staff.userId) {
+        throw new ValidationError("Selected staff member is already this advisor.");
+      }
+      replaceAdvisorRecordId = prevAdvisor.id;
+      replacedAdvisorUserId = prevAdvisor.userId;
+      if (targetClassroomId === null && prevAdvisor.classroomId) {
+        targetClassroomId = prevAdvisor.classroomId;
+      }
+    }
+
+    if (targetClassroomId) {
+      const classroom = await prisma.classroom.findUnique({
+        where: { id: targetClassroomId },
+        select: { id: true, departmentId: true, advisor: { select: { id: true } } },
+      });
+      if (!classroom) {
+        throw new NotFoundError("Assigned classroom not found.");
+      }
+      if (classroom.departmentId !== departmentId) {
+        throw new ForbiddenError(
+          "Access denied. Cannot assign advisor to a classroom from another department."
+        );
+      }
+      if (classroom.advisor && classroom.advisor.id !== replaceAdvisorRecordId) {
+        throw new ConflictError(
+          "This classroom already has an advisor assigned. Unassign the current advisor first."
+        );
+      }
+    }
+
+    let promoted;
+    try {
+      promoted = await hodRepository.promoteStaffToAdvisorTx(
+        staff.userId,
+        targetClassroomId,
+        replaceAdvisorRecordId
+      );
+    } catch (err: unknown) {
+      if ((err as { code?: string }).code === "P2002") {
+        throw new ConflictError(
+          "This staff member is already an advisor or the selected classroom already has an advisor."
+        );
+      }
+      throw err;
+    }
+
+    await Promise.all([
+      cacheService.del(`hod:dashboard:${departmentId}`),
+      cacheService.del(`user:active:${staff.userId}`),
+      ...(replacedAdvisorUserId ? [cacheService.del(`user:active:${replacedAdvisorUserId}`)] : []),
+    ]);
+
+    await auditService.log({
+      actorUserId,
+      departmentId,
+      action: replaceAdvisorRecordId ? "ADVISOR_REPLACED_BY_STAFF" : "ADVISOR_PROMOTED_FROM_STAFF",
+      entityType: "User",
+      entityId: staff.userId,
+      metadata: {
+        staffId: staff.id,
+        employeeCode: staff.employeeCode,
+        email: staff.user.email,
+        classroomId: targetClassroomId,
+        ...(replacedAdvisorUserId && { replacedAdvisorUserId }),
+      },
+      ipAddress,
+    });
+
+    return promoted;
   },
 
   async getAdvisorById(id: string, departmentId: string) {
@@ -434,7 +559,8 @@ export const hodService = {
   async getApprovalsSummary(departmentId: string) {
     const candidates = await hodRepository.getApprovalQueueCandidates(departmentId);
     const pendingCount = candidates.filter((s) => {
-      const subjects = s.classroom.subjects;
+      const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+      const subjects = s.classroom.subjects.filter((sub) => !excludedIds.has(sub.id));
       if (subjects.length === 0) return false;
       const allApproved = subjects.every((sub) =>
         sub.approvals.some((a) => a.studentId === s.id && a.status === "APPROVED")
@@ -469,7 +595,8 @@ export const hodService = {
 
     const candidates = await hodRepository.getApprovalQueueCandidates(departmentId, query.search);
     const pending = candidates.filter((s) => {
-      const subjects = s.classroom.subjects;
+      const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+      const subjects = s.classroom.subjects.filter((sub) => !excludedIds.has(sub.id));
       if (subjects.length === 0) return false;
       const allApproved = subjects.every((sub) =>
         sub.approvals.some((a) => a.studentId === s.id && a.status === "APPROVED")
@@ -482,27 +609,32 @@ export const hodService = {
 
     const start = (query.page - 1) * query.limit;
     return {
-      data: pending.slice(start, start + query.limit).map((s) => ({
-        student: {
-          id: s.id,
-          registerNumber: s.registerNumber,
-          classroom: { id: s.classroom.id, name: s.classroom.name },
-          user: s.user,
-          feeVerification: {
-            verified: Boolean(
-              s.feeVerification?.advisorApproved ||
-              s.feeVerification?.hodApproved ||
-              s.feeVerification?.cashierApproved
-            ),
-            advisorApproved: s.feeVerification?.advisorApproved ?? false,
-            hodApproved: s.feeVerification?.hodApproved ?? false,
-            cashierApproved: s.feeVerification?.cashierApproved ?? false,
+      data: pending.slice(start, start + query.limit).map((s) => {
+        const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+        return {
+          student: {
+            id: s.id,
+            registerNumber: s.registerNumber,
+            classroom: { id: s.classroom.id, name: s.classroom.name },
+            user: s.user,
+            feeVerification: {
+              verified: Boolean(
+                s.feeVerification?.advisorApproved ||
+                s.feeVerification?.hodApproved ||
+                s.feeVerification?.cashierApproved
+              ),
+              advisorApproved: s.feeVerification?.advisorApproved ?? false,
+              hodApproved: s.feeVerification?.hodApproved ?? false,
+              cashierApproved: s.feeVerification?.cashierApproved ?? false,
+            },
           },
-        },
-        subjects: s.classroom.subjects.map((sub) => ({ id: sub.id, code: sub.code, name: sub.name })),
-        advisorDecision: (s.approvals.find((a) => a.approverRole === Role.ADVISOR)?.status ?? "PENDING") as "APPROVED" | "PENDING" | "REJECTED",
-        status: "PENDING" as const,
-      })),
+          subjects: s.classroom.subjects
+            .filter((sub) => !excludedIds.has(sub.id))
+            .map((sub) => ({ id: sub.id, code: sub.code, name: sub.name })),
+          advisorDecision: (s.approvals.find((a) => a.approverRole === Role.ADVISOR)?.status ?? "PENDING") as "APPROVED" | "PENDING" | "REJECTED",
+          status: "PENDING" as const,
+        };
+      }),
       meta: {
         total: pending.length,
         page: query.page,
@@ -647,9 +779,17 @@ export const hodService = {
     const rows: (string | number)[][] = [];
 
     for (const s of students) {
-      const totalSubjects = s.classroom.subjects.length;
-      const staffApprovedCount = s.approvals.filter((a) => a.approverRole === Role.STAFF && a.status === "APPROVED").length;
-      const staffRejectedCount = s.approvals.filter((a) => a.approverRole === Role.STAFF && a.status === "REJECTED").length;
+      const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+      const activeIds = new Set(
+        s.classroom.subjects.map((sub) => sub.id).filter((id) => !excludedIds.has(id))
+      );
+      const totalSubjects = activeIds.size;
+      const staffApprovedCount = s.approvals.filter(
+        (a) => a.approverRole === Role.STAFF && a.status === "APPROVED" && a.subjectId && activeIds.has(a.subjectId)
+      ).length;
+      const staffRejectedCount = s.approvals.filter(
+        (a) => a.approverRole === Role.STAFF && a.status === "REJECTED" && a.subjectId && activeIds.has(a.subjectId)
+      ).length;
 
       const advisorAppr = s.approvals.find((a) => a.approverRole === Role.ADVISOR && !a.subjectId);
       const hodAppr = s.approvals.find((a) => a.approverRole === Role.HOD && !a.subjectId);
@@ -717,9 +857,17 @@ export const hodService = {
     const rows: (string | number)[][] = [];
 
     for (const s of students) {
-      const totalSubjects = s.classroom.subjects.length;
-      const staffApprovedCount = s.approvals.filter((a) => a.approverRole === Role.STAFF && a.status === "APPROVED").length;
-      const staffRejectedCount = s.approvals.filter((a) => a.approverRole === Role.STAFF && a.status === "REJECTED").length;
+      const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+      const activeIds = new Set(
+        s.classroom.subjects.map((sub) => sub.id).filter((id) => !excludedIds.has(id))
+      );
+      const totalSubjects = activeIds.size;
+      const staffApprovedCount = s.approvals.filter(
+        (a) => a.approverRole === Role.STAFF && a.status === "APPROVED" && a.subjectId && activeIds.has(a.subjectId)
+      ).length;
+      const staffRejectedCount = s.approvals.filter(
+        (a) => a.approverRole === Role.STAFF && a.status === "REJECTED" && a.subjectId && activeIds.has(a.subjectId)
+      ).length;
 
       const advisorAppr = s.approvals.find((a) => a.approverRole === Role.ADVISOR && !a.subjectId);
       const hodAppr = s.approvals.find((a) => a.approverRole === Role.HOD && !a.subjectId);

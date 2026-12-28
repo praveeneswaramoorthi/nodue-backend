@@ -24,6 +24,9 @@ import {
   staffIdParamSchema,
   subjectIdParamSchema,
   subjectStaffParamSchema,
+  studentSubjectParamSchema,
+  excludeStudentSubjectSchema,
+  ExcludeStudentSubjectInput,
   CreateStudentInput,
   UpdateStudentInput,
   GetStudentsQuery,
@@ -76,6 +79,37 @@ export const advisorRoutes: FastifyPluginAsync = async (fastify) => {
       preValidation: [validateParams(studentIdParamSchema)],
     },
     advisorController.getStudentStatus
+  );
+
+  // ─── Student Subject Exclusions (Electives / Exemptions) ──────────────────
+  fastify.get<{ Params: { id: string } }>(
+    "/students/:id/subjects",
+    {
+      preHandler: advisorGuard,
+      preValidation: [validateParams(studentIdParamSchema)],
+    },
+    advisorController.getStudentSubjects
+  );
+
+  fastify.post<{ Params: { id: string; subjectId: string }; Body: ExcludeStudentSubjectInput }>(
+    "/students/:id/subjects/:subjectId/exclude",
+    {
+      preHandler: advisorGuard,
+      preValidation: [
+        validateParams(studentSubjectParamSchema),
+        validateBody(excludeStudentSubjectSchema),
+      ],
+    },
+    advisorController.excludeStudentFromSubject
+  );
+
+  fastify.delete<{ Params: { id: string; subjectId: string } }>(
+    "/students/:id/subjects/:subjectId/exclude",
+    {
+      preHandler: advisorGuard,
+      preValidation: [validateParams(studentSubjectParamSchema)],
+    },
+    advisorController.restoreStudentToSubject
   );
 
 

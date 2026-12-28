@@ -46,6 +46,7 @@ export class AuthService {
       role: Role;
       departmentId: string | null;
       department?: { id: string; code: string; name: string } | null;
+      staffProfile?: { employeeCode: string; designation: string } | null;
     };
     rawRefreshToken: string;
   }> {
@@ -64,6 +65,7 @@ export class AuthService {
       isActive: boolean;
       departmentId: string | null;
       department: { id: string; code: string; name: string } | null;
+      staffProfile?: { employeeCode: string; designation: string } | null;
     } | null = null;
 
     if (!identifier.includes("@")) {
@@ -111,6 +113,7 @@ export class AuthService {
               isActive: true,
               departmentId: true,
               department: { select: { id: true, code: true, name: true } },
+              staffProfile: { select: { employeeCode: true, designation: true } },
             },
           }),
     ]);
@@ -186,6 +189,7 @@ export class AuthService {
         role: user.role,
         departmentId: user.departmentId,
         department: user.department,
+        staffProfile: user.staffProfile ?? null,
       },
       rawRefreshToken,
     };

@@ -62,6 +62,12 @@ export const assignAdvisorClassroomSchema = z.object({
   classroomId: z.string().uuid("Invalid classroom ID").nullable(),
 });
 
+export const promoteStaffToAdvisorSchema = z.object({
+  staffId: z.string().uuid("Invalid staff ID"),
+  classroomId: z.string().uuid("Invalid classroom ID").optional().nullable(),
+  replaceAdvisorId: z.string().uuid("Invalid advisor ID").optional().nullable(),
+});
+
 // ─── Department Schemas ───────────────────────────────────────────────────────
 
 export const updateDepartmentSchema = z.object({
@@ -172,6 +178,7 @@ export type CreateAdvisorInput = z.infer<typeof createAdvisorSchema>;
 export type UpdateAdvisorInput = z.infer<typeof updateAdvisorSchema>;
 export type GetAdvisorsQuery = z.infer<typeof getAdvisorsQuerySchema>;
 export type AssignAdvisorClassroomInput = z.infer<typeof assignAdvisorClassroomSchema>;
+export type PromoteStaffToAdvisorInput = z.infer<typeof promoteStaffToAdvisorSchema>;
 
 export type UpdateDepartmentInput = z.infer<typeof updateDepartmentSchema>;
 export type GetHodAuditLogsQuery = z.infer<typeof getHodAuditLogsQuerySchema>;

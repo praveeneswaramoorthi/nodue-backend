@@ -22,9 +22,10 @@ import {
   RevertStaffApprovalInput,
 } from "./staff.schema";
 
-// All staff routes require authentication + STAFF role. Assignment-level
-// authorization is enforced per resource inside the service layer.
-const staffGuard = [authenticate, authorize(Role.STAFF)];
+// All staff routes require authentication and a teaching-capable role
+// (STAFF, or ADVISOR/HOD with an attached Staff profile). Assignment-level
+// authorization and Staff-profile presence are strictly enforced in the service layer.
+const staffGuard = [authenticate, authorize(Role.STAFF, Role.ADVISOR, Role.HOD)];
 
 export const staffRoutes: FastifyPluginAsync = async (fastify) => {
   // ─── Dashboard ────────────────────────────────────────────────────────────

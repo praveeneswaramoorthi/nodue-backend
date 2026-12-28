@@ -5,6 +5,7 @@ import {
   UpdateClassroomInput,
   GetClassroomsQuery,
   CreateAdvisorInput,
+  PromoteStaffToAdvisorInput,
   UpdateAdvisorInput,
   GetAdvisorsQuery,
   AssignAdvisorClassroomInput,
@@ -104,6 +105,24 @@ export const hodController = {
       data: result.data,
       meta: result.meta,
     });
+  },
+
+  async getStaffCandidates(request: FastifyRequest, reply: FastifyReply) {
+    const data = await hodService.getStaffCandidates(request.departmentId!);
+    return reply.status(200).send({ success: true, data });
+  },
+
+  async promoteStaffToAdvisor(
+    request: FastifyRequest<{ Body: PromoteStaffToAdvisorInput }>,
+    reply: FastifyReply
+  ) {
+    const data = await hodService.promoteStaffToAdvisor(
+      request.departmentId!,
+      request.body,
+      request.user!.userId,
+      request.ip
+    );
+    return reply.status(201).send({ success: true, data });
   },
 
   async getAdvisorById(

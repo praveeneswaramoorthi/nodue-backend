@@ -141,6 +141,7 @@ model Student {
   approvals Approval[]
   fees      Fee[]
   feeVerification FeeVerification?
+  subjectExclusions StudentSubjectExclusion[]
 
   createdAt DateTime   @default(now())
   updatedAt DateTime   @updatedAt
@@ -192,6 +193,7 @@ model Subject {
 
   subjectStaff SubjectStaff[]
   approvals    Approval[]
+  exclusions   StudentSubjectExclusion[]
 
   createdAt DateTime   @default(now())
   updatedAt DateTime   @updatedAt
@@ -220,6 +222,24 @@ model SubjectStaff {
   @@unique([subjectId, staffId])
   @@index([subjectId])
   @@index([staffId])
+}
+
+// Opt-out overrides for students who do not take a specific classroom subject
+// (e.g. electives, lateral-entry exemptions). Effective subjects for a student
+// are always: classroom.subjects MINUS student.subjectExclusions.
+model StudentSubjectExclusion {
+  id           String   @id @default(uuid())
+  studentId    String
+  student      Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  subjectId    String
+  subject      Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  reason       String?
+  excludedById String?
+  createdAt    DateTime @default(now())
+
+  @@unique([studentId, subjectId])
+  @@index([studentId])
+  @@index([subjectId])
 }
 
 // Fee verification state (simple OR workflow, NOT financial accounting).

@@ -19,6 +19,7 @@ import {
   userIdParamSchema,
   departmentIdParamSchema,
   assignHodSchema,
+  enableStaffProfileSchema,
   CreateHodInput,
   UpdateHodStatusInput,
   GetUsersQuery,
@@ -29,6 +30,7 @@ import {
   GetStaffQuery,
   UpdateUserInput,
   AssignHodInput,
+  EnableStaffProfileInput,
 } from "./admin.schema";
 
 // All admin routes require both authentication and ADMIN role authorization
@@ -105,6 +107,29 @@ export const adminRoutes: FastifyPluginAsync = async (fastify) => {
       preValidation: [validateParams(userIdParamSchema)],
     },
     adminController.deleteUser
+  );
+
+  // POST /api/v1/admin/users/:id/staff-profile (enable dual teaching role for ADVISOR/HOD)
+  fastify.post<{ Params: { id: string }; Body: EnableStaffProfileInput }>(
+    "/users/:id/staff-profile",
+    {
+      preHandler: adminGuard,
+      preValidation: [
+        validateParams(userIdParamSchema),
+        validateBody(enableStaffProfileSchema),
+      ],
+    },
+    adminController.enableStaffProfile
+  );
+
+  // DELETE /api/v1/admin/users/:id/staff-profile (disable dual teaching role when no mappings exist)
+  fastify.delete<{ Params: { id: string } }>(
+    "/users/:id/staff-profile",
+    {
+      preHandler: adminGuard,
+      preValidation: [validateParams(userIdParamSchema)],
+    },
+    adminController.disableStaffProfile
   );
 
   // POST /api/v1/admin/departments/:id/assign-hod

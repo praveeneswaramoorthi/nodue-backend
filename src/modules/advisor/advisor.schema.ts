@@ -170,6 +170,15 @@ export const subjectStaffParamSchema = z.object({
   staffId: z.string().uuid("Invalid staff ID format"),
 });
 
+export const studentSubjectParamSchema = z.object({
+  id: z.string().uuid("Invalid student ID format"),
+  subjectId: z.string().uuid("Invalid subject ID format"),
+});
+
+export const excludeStudentSubjectSchema = z.object({
+  reason: z.string().max(300).trim().optional().nullable(),
+});
+
 
 
 // ─── Inferred Types ─────────────────────────────────────────────────────────
@@ -192,6 +201,7 @@ export type GetAdvisorApprovalsQuery = z.infer<typeof getAdvisorApprovalsQuerySc
 export type DecideAdvisorApprovalInput = z.infer<typeof decideAdvisorApprovalSchema>;
 export type BulkDecideAdvisorApprovalInput = z.infer<typeof bulkDecideAdvisorApprovalSchema>;
 export type GetFinalVerificationQuery = z.infer<typeof getFinalVerificationQuerySchema>;
+export type ExcludeStudentSubjectInput = z.infer<typeof excludeStudentSubjectSchema>;
 
 // ─── Bulk Subject Import ──────────────────────────────────────────────────────
 

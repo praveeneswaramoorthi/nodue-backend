@@ -262,6 +262,45 @@ export const advisorController = {
     return reply.send({ success: true, data });
   },
 
+  // ─── Student Subject Exclusions (Electives / Exemptions) ──────────────────
+
+  async getStudentSubjects(request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) {
+    const { userId } = requestMeta(request);
+    const data = await advisorService.getStudentSubjects(userId, request.params.id);
+    return reply.send({ success: true, data });
+  },
+
+  async excludeStudentFromSubject(
+    request: FastifyRequest<{ Params: { id: string; subjectId: string }; Body: { reason?: string | null } }>,
+    reply: FastifyReply
+  ) {
+    const { userId, ip, userAgent } = requestMeta(request);
+    const data = await advisorService.excludeStudentFromSubject(
+      userId,
+      request.params.id,
+      request.params.subjectId,
+      request.body?.reason ?? null,
+      ip,
+      userAgent
+    );
+    return reply.send({ success: true, data });
+  },
+
+  async restoreStudentToSubject(
+    request: FastifyRequest<{ Params: { id: string; subjectId: string } }>,
+    reply: FastifyReply
+  ) {
+    const { userId, ip, userAgent } = requestMeta(request);
+    const data = await advisorService.restoreStudentToSubject(
+      userId,
+      request.params.id,
+      request.params.subjectId,
+      ip,
+      userAgent
+    );
+    return reply.send({ success: true, data });
+  },
+
   // ─── Bulk Import & Reports ────────────────────────────────────────────────
 
   async bulkImportSubjects(request: FastifyRequest, reply: FastifyReply) {

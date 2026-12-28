@@ -333,6 +333,14 @@ export const hodRepository = {
               },
             },
           },
+          staffProfile: {
+            select: {
+              id: true,
+              employeeCode: true,
+              designation: true,
+              _count: { select: { subjectStaff: true } },
+            },
+          },
         },
       }),
       prisma.user.count({ where }),
@@ -347,6 +355,99 @@ export const hodRepository = {
         totalPages: Math.ceil(total / limit),
       },
     };
+  },
+
+  async getDepartmentStaffCandidates(departmentId: string) {
+    return prisma.staff.findMany({
+      where: {
+        departmentId,
+        user: {
+          role: Role.STAFF,
+          isActive: true,
+          advisorProfile: null,
+        },
+      },
+      orderBy: [{ user: { firstName: "asc" } }, { user: { lastName: "asc" } }],
+      select: {
+        id: true,
+        employeeCode: true,
+        designation: true,
+        user: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+          },
+        },
+        _count: { select: { subjectStaff: true } },
+      },
+    });
+  },
+
+  async promoteStaffToAdvisorTx(
+    userId: string,
+    classroomId?: string | null,
+    replaceAdvisorRecordId?: string | null
+  ) {
+    return prisma.$transaction(async (tx) => {
+      if (replaceAdvisorRecordId) {
+        await tx.advisor.update({
+          where: { id: replaceAdvisorRecordId },
+          data: { classroomId: null },
+        });
+      }
+
+      await tx.user.update({
+        where: { id: userId },
+        data: { role: Role.ADVISOR },
+      });
+
+      const advisor = await tx.advisor.create({
+        data: {
+          userId,
+          classroomId: classroomId || null,
+        },
+        select: {
+          id: true,
+          userId: true,
+          classroomId: true,
+          assignedAt: true,
+          classroom: {
+            select: {
+              id: true,
+              name: true,
+              batch: true,
+              semester: true,
+              section: true,
+            },
+          },
+        },
+      });
+
+      const user = await tx.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          role: true,
+          isActive: true,
+          createdAt: true,
+          staffProfile: {
+            select: {
+              id: true,
+              employeeCode: true,
+              designation: true,
+              _count: { select: { subjectStaff: true } },
+            },
+          },
+        },
+      });
+
+      return { ...user!, advisorProfile: advisor };
+    });
   },
 
   async createAdvisor(
@@ -389,6 +490,26 @@ export const hodRepository = {
               section: true,
             },
           },
+        },
+      });
+
+      // 3. Auto-attach a teaching Staff profile so this Advisor appears in
+      // subject assignments and gets single-login Advisor + Teaching access.
+      const dept = await tx.department.findUnique({
+        where: { id: departmentId },
+        select: { code: true },
+      });
+      const deptTag = (dept?.code ?? "DEPT").replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 12);
+      const baseCode = `ADV-${deptTag}-${user.id.slice(0, 4).toUpperCase()}`;
+      const codeExists = await tx.staff.findUnique({ where: { employeeCode: baseCode }, select: { id: true } });
+      const employeeCode = codeExists ? `${baseCode}${user.id.slice(4, 6).toUpperCase()}` : baseCode;
+      await tx.staff.create({
+        data: {
+          userId: user.id,
+          employeeCode,
+          designation: "Assistant Professor",
+          departmentId,
+          classroomId: null,
         },
       });
 
@@ -596,7 +717,7 @@ export const hodRepository = {
       prisma.feeVerification.count({
         where: {
           student: { departmentId },
-          OR: [{ advisorApproved: true }, { hodApproved: true }],
+          OR: [{ advisorApproved: true }, { hodApproved: true }, { cashierApproved: true }],
         },
       }),
     ]);
@@ -653,6 +774,9 @@ export const hodRepository = {
         },
         feeVerification: {
           select: { advisorApproved: true, hodApproved: true, cashierApproved: true },
+        },
+        subjectExclusions: {
+          select: { subjectId: true },
         },
       },
       orderBy: { registerNumber: "asc" },
@@ -786,6 +910,9 @@ export const hodRepository = {
         },
         approvals: {
           select: { approverRole: true, subjectId: true, status: true, remarks: true },
+        },
+        subjectExclusions: {
+          select: { subjectId: true },
         },
       },
       orderBy: [

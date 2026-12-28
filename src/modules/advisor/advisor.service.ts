@@ -1,3 +1,4 @@
+import { prisma } from "../../plugins/database";
 import { advisorRepository, AdvisorScope } from "./advisor.repository";
 import { cacheService } from "../../plugins/redis";
 import { auditService } from "../../utils/auditService";
@@ -527,6 +528,235 @@ export const advisorService = {
     });
   },
 
+  // ─── Student Subject Exclusions (Electives / Exemptions) ──────────────────
+
+  async getStudentSubjects(userId: string, studentId: string) {
+    const scope = await this.requireScope(userId);
+    const student = await advisorRepository.findStudentInScope(studentId, scope.classroomId);
+    if (!student) {
+      const elsewhere = await advisorRepository.findStudentByIdAnywhere(studentId);
+      if (elsewhere) {
+        throw new ForbiddenError("This student belongs to another classroom.");
+      }
+      throw new NotFoundError("Student not found.");
+    }
+
+    const [subjects, exclusions, approvals] = await Promise.all([
+      prisma.subject.findMany({
+        where: { classroomId: scope.classroomId },
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          credits: true,
+          semester: true,
+          subjectStaff: {
+            select: {
+              staff: {
+                select: {
+                  user: { select: { firstName: true, lastName: true } },
+                },
+              },
+            },
+          },
+        },
+        orderBy: { code: "asc" },
+      }),
+      prisma.studentSubjectExclusion.findMany({
+        where: { studentId },
+        select: { subjectId: true, reason: true, createdAt: true },
+      }),
+      prisma.approval.findMany({
+        where: { studentId, approverRole: Role.STAFF, subjectId: { not: null } },
+        select: { subjectId: true, status: true },
+      }),
+    ]);
+
+    const exclusionMap = new Map(exclusions.map((e) => [e.subjectId, e]));
+    const approvalMap = new Map(approvals.map((a) => [a.subjectId as string, a.status]));
+
+    return subjects.map((sub) => {
+      const ex = exclusionMap.get(sub.id);
+      return {
+        id: sub.id,
+        code: sub.code,
+        name: sub.name,
+        credits: sub.credits,
+        semester: sub.semester,
+        staffNames: sub.subjectStaff.map(
+          (ss) => `${ss.staff.user.firstName} ${ss.staff.user.lastName}`
+        ),
+        isExcluded: Boolean(ex),
+        exclusionReason: ex?.reason ?? null,
+        excludedAt: ex?.createdAt ?? null,
+        approvalStatus: ex ? "EXCLUDED" : (approvalMap.get(sub.id) ?? "PENDING"),
+      };
+    });
+  },
+
+  async excludeStudentFromSubject(
+    userId: string,
+    studentId: string,
+    subjectId: string,
+    reason?: string | null,
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const scope = await this.requireScope(userId);
+    const [student, subject] = await Promise.all([
+      prisma.student.findFirst({
+        where: { id: studentId, classroomId: scope.classroomId },
+        select: { id: true, registerNumber: true },
+      }),
+      prisma.subject.findFirst({
+        where: { id: subjectId, classroomId: scope.classroomId },
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          subjectStaff: { select: { staff: { select: { userId: true } } } },
+        },
+      }),
+    ]);
+
+    if (!student) {
+      const exists = await advisorRepository.findStudentByIdAnywhere(studentId);
+      if (exists) throw new ForbiddenError("This student belongs to another classroom.");
+      throw new NotFoundError("Student not found.");
+    }
+    if (!subject) {
+      throw new NotFoundError("Subject not found in your classroom.");
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      const exclusion = await tx.studentSubjectExclusion.upsert({
+        where: { studentId_subjectId: { studentId, subjectId } },
+        update: { reason: reason?.trim() || null, excludedById: userId },
+        create: {
+          studentId,
+          subjectId,
+          reason: reason?.trim() || null,
+          excludedById: userId,
+        },
+        select: { id: true, studentId: true, subjectId: true, reason: true, createdAt: true },
+      });
+
+      // Remove any stale staff approval row for the excluded subject
+      await tx.approval.deleteMany({
+        where: { studentId, subjectId, approverRole: Role.STAFF },
+      });
+
+      // If removing this pending subject makes the student fully eligible, auto-finalize
+      await approvalEngine.tryFinalizeTx(
+        tx,
+        studentId,
+        userId,
+        scope.departmentId,
+        ipAddress,
+        userAgent
+      );
+
+      return exclusion;
+    });
+
+    await Promise.all([
+      invalidateAdvisorCache(userId),
+      ...subject.subjectStaff.map((ss) => invalidateStaffCache(ss.staff.userId)),
+    ]);
+
+    await auditService.log({
+      actorUserId: userId,
+      departmentId: scope.departmentId,
+      action: "STUDENT_SUBJECT_EXCLUDED",
+      entityType: "StudentSubjectExclusion",
+      entityId: result.id,
+      metadata: {
+        studentId,
+        registerNumber: student.registerNumber,
+        subjectId,
+        subjectCode: subject.code,
+        reason: result.reason,
+      },
+      ipAddress,
+      userAgent,
+    });
+
+    return result;
+  },
+
+  async restoreStudentToSubject(
+    userId: string,
+    studentId: string,
+    subjectId: string,
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const scope = await this.requireScope(userId);
+    const [student, subject] = await Promise.all([
+      prisma.student.findFirst({
+        where: { id: studentId, classroomId: scope.classroomId },
+        select: { id: true, registerNumber: true, isVerified: true },
+      }),
+      prisma.subject.findFirst({
+        where: { id: subjectId, classroomId: scope.classroomId },
+        select: {
+          id: true,
+          code: true,
+          subjectStaff: { select: { staff: { select: { userId: true } } } },
+        },
+      }),
+    ]);
+
+    if (!student) {
+      const exists = await advisorRepository.findStudentByIdAnywhere(studentId);
+      if (exists) throw new ForbiddenError("This student belongs to another classroom.");
+      throw new NotFoundError("Student not found.");
+    }
+    if (!subject) {
+      throw new NotFoundError("Subject not found in your classroom.");
+    }
+
+    const removed = await prisma.$transaction(async (tx) => {
+      const del = await tx.studentSubjectExclusion.deleteMany({
+        where: { studentId, subjectId },
+      });
+
+      // Restoring an unapproved subject invalidates final verification
+      if (del.count > 0 && student.isVerified) {
+        await tx.student.update({
+          where: { id: studentId },
+          data: { isVerified: false, verifiedAt: null },
+        });
+      }
+
+      return del.count > 0;
+    });
+
+    if (removed) {
+      await Promise.all([
+        invalidateAdvisorCache(userId),
+        ...subject.subjectStaff.map((ss) => invalidateStaffCache(ss.staff.userId)),
+      ]);
+      await auditService.log({
+        actorUserId: userId,
+        departmentId: scope.departmentId,
+        action: "STUDENT_SUBJECT_RESTORED",
+        entityType: "StudentSubjectExclusion",
+        entityId: studentId,
+        metadata: {
+          studentId,
+          registerNumber: student.registerNumber,
+          subjectId,
+          subjectCode: subject.code,
+        },
+        ipAddress,
+        userAgent,
+      });
+    }
+
+    return { studentId, subjectId, restored: removed };
+  },
+
   // ─── Approvals (Phase 7: advisor stage) ───────────────────────────────────
 
   async getApprovals(userId: string, query: GetAdvisorApprovalsQuery) {
@@ -543,7 +773,8 @@ export const advisorService = {
 
     const candidates = await advisorRepository.getApprovalQueueCandidates(scope.classroomId, query.search);
     const pending = candidates.filter((s) => {
-      const subjects = s.classroom.subjects;
+      const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+      const subjects = s.classroom.subjects.filter((sub) => !excludedIds.has(sub.id));
       if (subjects.length === 0) return false;
       const allApproved = subjects.every((sub) =>
         sub.approvals.some((a) => a.studentId === s.id && a.status === "APPROVED")
@@ -553,26 +784,31 @@ export const advisorService = {
 
     const start = (query.page - 1) * query.limit;
     return {
-      data: pending.slice(start, start + query.limit).map((s) => ({
-        student: {
-          id: s.id,
-          registerNumber: s.registerNumber,
-          classroom: { id: s.classroom.id, name: s.classroom.name },
-          user: s.user,
-          feeVerification: {
-            verified: Boolean(
-              s.feeVerification?.advisorApproved ||
-              s.feeVerification?.hodApproved ||
-              s.feeVerification?.cashierApproved
-            ),
-            advisorApproved: s.feeVerification?.advisorApproved ?? false,
-            hodApproved: s.feeVerification?.hodApproved ?? false,
-            cashierApproved: s.feeVerification?.cashierApproved ?? false,
+      data: pending.slice(start, start + query.limit).map((s) => {
+        const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+        return {
+          student: {
+            id: s.id,
+            registerNumber: s.registerNumber,
+            classroom: { id: s.classroom.id, name: s.classroom.name },
+            user: s.user,
+            feeVerification: {
+              verified: Boolean(
+                s.feeVerification?.advisorApproved ||
+                s.feeVerification?.hodApproved ||
+                s.feeVerification?.cashierApproved
+              ),
+              advisorApproved: s.feeVerification?.advisorApproved ?? false,
+              hodApproved: s.feeVerification?.hodApproved ?? false,
+              cashierApproved: s.feeVerification?.cashierApproved ?? false,
+            },
           },
-        },
-        subjects: s.classroom.subjects.map((sub) => ({ id: sub.id, code: sub.code, name: sub.name })),
-        status: "PENDING" as const,
-      })),
+          subjects: s.classroom.subjects
+            .filter((sub) => !excludedIds.has(sub.id))
+            .map((sub) => ({ id: sub.id, code: sub.code, name: sub.name })),
+          status: "PENDING" as const,
+        };
+      }),
       meta: {
         total: pending.length,
         page: query.page,
@@ -761,9 +997,17 @@ export const advisorService = {
     const rows: (string | number)[][] = [];
 
     for (const s of students) {
-      const totalSubjects = s.classroom.subjects.length;
-      const staffApprovedCount = s.approvals.filter((a) => a.approverRole === Role.STAFF && a.status === "APPROVED").length;
-      const staffRejectedCount = s.approvals.filter((a) => a.approverRole === Role.STAFF && a.status === "REJECTED").length;
+      const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+      const activeIds = new Set(
+        s.classroom.subjects.map((sub) => sub.id).filter((id) => !excludedIds.has(id))
+      );
+      const totalSubjects = activeIds.size;
+      const staffApprovedCount = s.approvals.filter(
+        (a) => a.approverRole === Role.STAFF && a.status === "APPROVED" && a.subjectId && activeIds.has(a.subjectId)
+      ).length;
+      const staffRejectedCount = s.approvals.filter(
+        (a) => a.approverRole === Role.STAFF && a.status === "REJECTED" && a.subjectId && activeIds.has(a.subjectId)
+      ).length;
 
       const advisorAppr = s.approvals.find((a) => a.approverRole === Role.ADVISOR && !a.subjectId);
       const hodAppr = s.approvals.find((a) => a.approverRole === Role.HOD && !a.subjectId);
@@ -832,9 +1076,17 @@ export const advisorService = {
     const rows: (string | number)[][] = [];
 
     for (const s of students) {
-      const totalSubjects = s.classroom.subjects.length;
-      const staffApprovedCount = s.approvals.filter((a) => a.approverRole === Role.STAFF && a.status === "APPROVED").length;
-      const staffRejectedCount = s.approvals.filter((a) => a.approverRole === Role.STAFF && a.status === "REJECTED").length;
+      const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+      const activeIds = new Set(
+        s.classroom.subjects.map((sub) => sub.id).filter((id) => !excludedIds.has(id))
+      );
+      const totalSubjects = activeIds.size;
+      const staffApprovedCount = s.approvals.filter(
+        (a) => a.approverRole === Role.STAFF && a.status === "APPROVED" && a.subjectId && activeIds.has(a.subjectId)
+      ).length;
+      const staffRejectedCount = s.approvals.filter(
+        (a) => a.approverRole === Role.STAFF && a.status === "REJECTED" && a.subjectId && activeIds.has(a.subjectId)
+      ).length;
 
       const advisorAppr = s.approvals.find((a) => a.approverRole === Role.ADVISOR && !a.subjectId);
       const hodAppr = s.approvals.find((a) => a.approverRole === Role.HOD && !a.subjectId);

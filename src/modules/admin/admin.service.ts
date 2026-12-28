@@ -13,6 +13,7 @@ import {
   UpdateStaffInput,
   GetStaffQuery,
   UpdateUserInput,
+  EnableStaffProfileInput,
   bulkImportStudentRowSchema,
   bulkImportStaffRowSchema,
   BulkImportResult,
@@ -246,6 +247,131 @@ export const adminService = {
     return deleted;
   },
 
+  async enableStaffProfile(
+    targetUserId: string,
+    input: EnableStaffProfileInput,
+    actorUserId: string,
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const user = await adminRepository.findUserWithStaffProfile(targetUserId);
+    if (!user) {
+      throw new NotFoundError("User not found.");
+    }
+    if (user.role !== Role.ADVISOR && user.role !== Role.HOD) {
+      throw new ValidationError(
+        "Dual staff teaching access can only be attached to ADVISOR or HOD accounts."
+      );
+    }
+    if (user.staffProfile) {
+      throw new ConflictError("This user already has an active staff teaching profile.");
+    }
+
+    const departmentId = input.departmentId ?? user.departmentId;
+    if (!departmentId) {
+      throw new ValidationError("Please select a department for the staff profile.");
+    }
+
+    const [department, codeTaken] = await Promise.all([
+      adminRepository.findDepartmentById(departmentId),
+      adminRepository.findStaffByEmployeeCode(input.employeeCode),
+    ]);
+    if (!department) {
+      throw new NotFoundError("Department not found.");
+    }
+    if (codeTaken) {
+      throw new ConflictError(
+        `A staff member with employee code '${input.employeeCode}' already exists.`
+      );
+    }
+
+    let staffProfile;
+    try {
+      staffProfile = await adminRepository.createStaffProfileForUser({
+        userId: user.id,
+        employeeCode: input.employeeCode,
+        designation: input.designation,
+        departmentId,
+      });
+    } catch (err: unknown) {
+      if ((err as { code?: string }).code === "P2002") {
+        throw new ConflictError("Employee code or staff profile already exists.");
+      }
+      throw err;
+    }
+
+    await Promise.all([
+      cacheService.del(CACHE_KEYS.dashboard),
+      cacheService.del(CACHE_KEYS.departments),
+      cacheService.del(CACHE_KEYS.departmentsList),
+    ]);
+
+    await auditService.log({
+      actorUserId,
+      departmentId,
+      action: "USER_STAFF_PROFILE_ENABLED",
+      entityType: "Staff",
+      entityId: staffProfile.id,
+      metadata: {
+        userId: user.id,
+        role: user.role,
+        email: user.email,
+        employeeCode: input.employeeCode,
+        designation: input.designation,
+      },
+      ipAddress,
+      userAgent,
+    });
+
+    return { userId: user.id, staffProfile };
+  },
+
+  async disableStaffProfile(
+    targetUserId: string,
+    actorUserId: string,
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const user = await adminRepository.findUserWithStaffProfile(targetUserId);
+    if (!user) {
+      throw new NotFoundError("User not found.");
+    }
+    if (user.role !== Role.ADVISOR && user.role !== Role.HOD) {
+      throw new ValidationError(
+        "Use Staff Management to remove standalone STAFF accounts."
+      );
+    }
+    if (!user.staffProfile) {
+      throw new NotFoundError("This user does not have an attached staff profile.");
+    }
+    if (user.staffProfile._count.subjectStaff > 0) {
+      throw new ConflictError(
+        "This user is still assigned to one or more subjects. Remove subject assignments before disabling Staff Access."
+      );
+    }
+
+    const removed = await adminRepository.deleteStaffProfile(user.id);
+
+    await Promise.all([
+      cacheService.del(CACHE_KEYS.dashboard),
+      cacheService.del(CACHE_KEYS.departments),
+      cacheService.del(CACHE_KEYS.departmentsList),
+    ]);
+
+    await auditService.log({
+      actorUserId,
+      departmentId: user.staffProfile.departmentId,
+      action: "USER_STAFF_PROFILE_DISABLED",
+      entityType: "Staff",
+      entityId: removed.id,
+      metadata: { userId: user.id, role: user.role, employeeCode: removed.employeeCode },
+      ipAddress,
+      userAgent,
+    });
+
+    return { userId: user.id, disabled: true };
+  },
+
   async assignHodToDepartment(
     departmentId: string,
     targetUserId: string,
@@ -431,6 +557,11 @@ export const adminService = {
     const staff = await adminRepository.findStaffById(staffId);
     if (!staff) {
       throw new NotFoundError("Staff member not found.");
+    }
+    if (staff.user.role !== Role.STAFF) {
+      throw new ConflictError(
+        `This staff profile belongs to an ${staff.user.role} account. Disable Staff Access from Users or HODs instead of deleting the account.`
+      );
     }
 
     const mappings = await adminRepository.countStaffMappings(staffId);
@@ -668,6 +799,9 @@ export const adminService = {
         approvals: {
           select: { approverRole: true, status: true, subjectId: true },
         },
+        subjectExclusions: {
+          select: { subjectId: true },
+        },
         feeVerification: {
           select: { advisorApproved: true, hodApproved: true, cashierApproved: true },
         },
@@ -695,7 +829,10 @@ export const adminService = {
     const rows: (string | number)[][] = [];
 
     for (const s of students) {
-      const classroomSubjectIds = new Set(s.classroom.subjects.map((sub) => sub.id));
+      const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+      const classroomSubjectIds = new Set(
+        s.classroom.subjects.map((sub) => sub.id).filter((id) => !excludedIds.has(id))
+      );
       const totalSubjects = classroomSubjectIds.size;
 
       const staffApprovedCount = s.approvals.filter(
@@ -769,6 +906,9 @@ export const adminService = {
         approvals: {
           select: { approverRole: true, status: true, subjectId: true },
         },
+        subjectExclusions: {
+          select: { subjectId: true },
+        },
         feeVerification: {
           select: { advisorApproved: true, hodApproved: true, cashierApproved: true },
         },
@@ -796,7 +936,10 @@ export const adminService = {
     const rows: (string | number)[][] = [];
 
     for (const s of students) {
-      const classroomSubjectIds = new Set(s.classroom.subjects.map((sub) => sub.id));
+      const excludedIds = new Set(s.subjectExclusions.map((e) => e.subjectId));
+      const classroomSubjectIds = new Set(
+        s.classroom.subjects.map((sub) => sub.id).filter((id) => !excludedIds.has(id))
+      );
       const totalSubjects = classroomSubjectIds.size;
 
       const staffApprovedCount = s.approvals.filter(

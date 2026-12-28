@@ -186,6 +186,17 @@ export const staffService = {
       throw new ForbiddenError("Student and subject belong to different classrooms.");
     }
 
+    // 2b. Student must not be excluded (exempted) from this subject
+    const exclusion = await prisma.studentSubjectExclusion.findUnique({
+      where: {
+        studentId_subjectId: { studentId: input.studentId, subjectId: input.subjectId },
+      },
+      select: { id: true },
+    });
+    if (exclusion) {
+      throw new ConflictError("This student is excluded from this subject.");
+    }
+
     // 3. Idempotent decision: same decision returns existing; a different
     // decision on an already-decided pair is rejected (decisions are final at
     // staff stage; later phases own further transitions).

@@ -46,8 +46,8 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
       decoded.role = user.role;
       decoded.departmentId = user.departmentId;
 
-      // Cache active status for 60 seconds
-      await cacheService.set(cacheKey, user.isActive, 60);
+      // Cache active status for 120 seconds (immediately evicted on deactivate/logout/role change)
+      await cacheService.set(cacheKey, user.isActive, 120);
     } else if (!isActive) {
       throw new UnauthorizedError("User account is inactive or disabled.");
     }

@@ -71,7 +71,10 @@ export const studentRepository = {
         },
       }),
       prisma.subject.findMany({
-        where: { classroomId: scope.classroomId },
+        where: {
+          classroomId: scope.classroomId,
+          exclusions: { none: { studentId: scope.studentId } },
+        },
         select: {
           id: true,
           approvals: {
@@ -131,7 +134,10 @@ export const studentRepository = {
 
   async getSubjects(scope: StudentScope, query: GetStudentSubjectsQuery) {
     const { page, limit, search, semester } = query;
-    const where: Prisma.SubjectWhereInput = { classroomId: scope.classroomId };
+    const where: Prisma.SubjectWhereInput = {
+      classroomId: scope.classroomId,
+      exclusions: { none: { studentId: scope.studentId } },
+    };
     if (search) {
       where.OR = [
         { name: { contains: search, mode: "insensitive" } },
@@ -179,7 +185,11 @@ export const studentRepository = {
 
   async findSubjectInScope(subjectId: string, scope: StudentScope) {
     return prisma.subject.findFirst({
-      where: { id: subjectId, classroomId: scope.classroomId },
+      where: {
+        id: subjectId,
+        classroomId: scope.classroomId,
+        exclusions: { none: { studentId: scope.studentId } },
+      },
       select: {
         id: true,
         code: true,
@@ -218,7 +228,10 @@ export const studentRepository = {
   async getStatusSnapshot(scope: StudentScope) {
     const [subjects, roleDecisions, fees, verification] = await Promise.all([
       prisma.subject.findMany({
-        where: { classroomId: scope.classroomId },
+        where: {
+          classroomId: scope.classroomId,
+          exclusions: { none: { studentId: scope.studentId } },
+        },
         select: {
           id: true,
           code: true,

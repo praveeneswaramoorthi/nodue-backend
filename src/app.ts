@@ -67,7 +67,7 @@ export function buildApp(): FastifyInstance {
             }
           : undefined,
     },
-    disableRequestLogging: false,
+    disableRequestLogging: env.NODE_ENV === "development",
     bodyLimit: 1048576, // 1MB body limit for security
     trustProxy: true, // Crucial for Render/Cloudflare: reads real client IP from X-Forwarded-For
   });

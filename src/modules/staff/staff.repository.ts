@@ -56,7 +56,8 @@ export const staffRepository = {
         user: { select: { isActive: true, role: true } },
       },
     });
-    if (!staff || staff.user.role !== Role.STAFF || !staff.user.isActive) {
+    const allowedTeachingRoles: Role[] = [Role.STAFF, Role.ADVISOR, Role.HOD];
+    if (!staff || !allowedTeachingRoles.includes(staff.user.role) || !staff.user.isActive) {
       return null;
     }
     return { staffId: staff.id, userId: staff.userId, departmentId: staff.departmentId };
@@ -184,7 +185,7 @@ export const staffRepository = {
             name: true,
             credits: true,
             semester: true,
-            _count: { select: { approvals: true } },
+            _count: { select: { approvals: true, exclusions: true } },
           },
           orderBy: { code: "asc" },
         },
@@ -198,13 +199,16 @@ export const staffRepository = {
       return { classroom: null, exists: !!exists };
     }
 
-    const studentCount = classroom._count.students;
-    const subjects = classroom.subjects.map((s) => ({
-      ...s,
-      studentCount,
-      pendingCount: Math.max(0, studentCount - s._count.approvals),
-    }));
-    return { classroom: { ...classroom, studentCount, subjects }, exists: true };
+    const totalClassStudents = classroom._count.students;
+    const subjects = classroom.subjects.map((s) => {
+      const enrolledCount = Math.max(0, totalClassStudents - s._count.exclusions);
+      return {
+        ...s,
+        studentCount: enrolledCount,
+        pendingCount: Math.max(0, enrolledCount - s._count.approvals),
+      };
+    });
+    return { classroom: { ...classroom, studentCount: totalClassStudents, subjects }, exists: true };
   },
 
   // ─── Dashboard ────────────────────────────────────────────────────────────
@@ -247,20 +251,20 @@ export const staffRepository = {
       }),
     ]);
 
-    // Pending pairs = sum over subjects of (classroom students − decided)
+    // Pending pairs = sum over subjects of (classroom students − excluded − decided)
     const perSubject = await prisma.subject.findMany({
       where: { id: { in: subjectIds } },
       select: {
         id: true,
         classroomId: true,
         classroom: { select: { _count: { select: { students: true } } } },
-        _count: { select: { approvals: true } },
+        _count: { select: { approvals: true, exclusions: true } },
       },
     });
     let pending = 0;
     let decidedTotal = 0;
     for (const s of perSubject) {
-      const total = s.classroom?._count.students ?? 0;
+      const total = Math.max(0, (s.classroom?._count.students ?? 0) - s._count.exclusions);
       const decided = s._count.approvals;
       pending += Math.max(0, total - decided);
       decidedTotal += decided;
@@ -316,7 +320,7 @@ export const staffRepository = {
               _count: { select: { students: true } },
             },
           },
-          _count: { select: { approvals: true } },
+          _count: { select: { approvals: true, exclusions: true } },
         },
         orderBy: { code: "asc" },
         skip: (page - 1) * limit,
@@ -325,8 +329,22 @@ export const staffRepository = {
       prisma.subject.count({ where: subjectWhere }),
     ]);
 
+    const adjusted = subjects.map((s) =>
+      s.classroom
+        ? {
+            ...s,
+            classroom: {
+              ...s.classroom,
+              _count: {
+                students: Math.max(0, s.classroom._count.students - s._count.exclusions),
+              },
+            },
+          }
+        : s
+    );
+
     return {
-      data: subjects,
+      data: adjusted,
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
   },
@@ -386,6 +404,7 @@ export const staffRepository = {
         classroom: {
           select: {
             students: {
+              where: { subjectExclusions: { none: { subjectId } } },
               select: {
                 id: true,
                 registerNumber: true,
@@ -458,6 +477,10 @@ export const staffRepository = {
             where: { subjectId: { in: subjectIds }, approverRole: Role.STAFF },
             select: { subjectId: true, status: true },
           },
+          subjectExclusions: {
+            where: { subjectId: { in: subjectIds } },
+            select: { subjectId: true },
+          },
         },
         orderBy: { registerNumber: "asc" },
         skip: (page - 1) * limit,
@@ -466,18 +489,26 @@ export const staffRepository = {
       prisma.student.count({ where }),
     ]);
 
-    const perClassroomCounts = new Map<string, number>();
+    const perClassroomSubjects = new Map<string, string[]>();
     for (const r of relevantSubjects) {
       const cid = r.subject.classroomId;
-      if (cid) perClassroomCounts.set(cid, (perClassroomCounts.get(cid) ?? 0) + 1);
+      if (!cid) continue;
+      const list = perClassroomSubjects.get(cid) ?? [];
+      list.push(r.subject.id);
+      perClassroomSubjects.set(cid, list);
     }
 
     return {
       data: students.map((s) => {
-        const totalPairs = perClassroomCounts.get(s.classroom.id) ?? 0;
+        const excludedSet = new Set(s.subjectExclusions.map((e) => e.subjectId));
+        const activeSubIds = (perClassroomSubjects.get(s.classroom.id) ?? []).filter(
+          (id) => !excludedSet.has(id)
+        );
+        const activeSet = new Set(activeSubIds);
+        const decided = s.approvals.filter((a) => a.subjectId && activeSet.has(a.subjectId)).length;
         return {
           ...s,
-          staffDecisions: { decided: s.approvals.length, total: totalPairs },
+          staffDecisions: { decided, total: activeSubIds.length },
         };
       }),
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
@@ -648,8 +679,8 @@ export const staffRepository = {
       total += Math.max(0, sCount - dCount);
     }
 
-    // Pair expansion is done in service over a bounded classroom-scale window
-    // so pagination over the pair space stays exact.
+    // Pair expansion skips both decided approvals and student-specific
+    // subject exclusions so pagination & totals stay 100% exact.
     const students = await prisma.student.findMany({
       where: studentWhere,
       select: {
@@ -662,6 +693,10 @@ export const staffRepository = {
           where: { subjectId: { in: subjectIds }, approverRole: Role.STAFF },
           select: { subjectId: true },
         },
+        subjectExclusions: {
+          where: { subjectId: { in: subjectIds } },
+          select: { subjectId: true },
+        },
       },
       orderBy: { registerNumber: "asc" },
       take: 500,
@@ -671,8 +706,10 @@ export const staffRepository = {
     const allPairs: Array<Record<string, unknown>> = [];
     for (const s of students) {
       const decided = new Set(s.approvals.map((a) => a.subjectId));
+      const excluded = new Set(s.subjectExclusions.map((e) => e.subjectId));
       for (const l of links) {
         if (l.subject.classroomId !== s.classroomId) continue;
+        if (excluded.has(l.subject.id)) continue;
         if (decided.has(l.subject.id)) continue;
         allPairs.push({
           student: {
@@ -690,7 +727,7 @@ export const staffRepository = {
     const start = (opts.page - 1) * opts.limit;
     return {
       data: allPairs.slice(start, start + opts.limit),
-      meta: { total, page: opts.page, limit: opts.limit, totalPages: Math.ceil(total / opts.limit) },
+      meta: { total: allPairs.length, page: opts.page, limit: opts.limit, totalPages: Math.ceil(allPairs.length / opts.limit) },
     };
   },
 

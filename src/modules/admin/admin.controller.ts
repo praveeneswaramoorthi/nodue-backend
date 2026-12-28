@@ -11,6 +11,7 @@ import {
   GetStaffQuery,
   UpdateUserInput,
   AssignHodInput,
+  EnableStaffProfileInput,
 } from "./admin.schema";
 import { STUDENT_CSV_TEMPLATE, STAFF_CSV_TEMPLATE } from "../../utils/csvParser";
 
@@ -97,6 +98,35 @@ export const adminController = {
   ) {
     const { userId, ip, userAgent } = requestMeta(request);
     const result = await adminService.deleteUser(
+      request.params.id,
+      userId,
+      ip,
+      userAgent
+    );
+    return reply.send({ success: true, data: result });
+  },
+
+  async enableStaffProfile(
+    request: FastifyRequest<{ Params: { id: string }; Body: EnableStaffProfileInput }>,
+    reply: FastifyReply
+  ) {
+    const { userId, ip, userAgent } = requestMeta(request);
+    const result = await adminService.enableStaffProfile(
+      request.params.id,
+      request.body,
+      userId,
+      ip,
+      userAgent
+    );
+    return reply.status(201).send({ success: true, data: result });
+  },
+
+  async disableStaffProfile(
+    request: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply
+  ) {
+    const { userId, ip, userAgent } = requestMeta(request);
+    const result = await adminService.disableStaffProfile(
       request.params.id,
       userId,
       ip,
